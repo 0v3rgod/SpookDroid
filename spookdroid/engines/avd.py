@@ -125,6 +125,20 @@ class AvdEngine(Engine):
         if overlays:
             adb.shell(["cmd", "overlay", "disable", *overlays], check=False)
 
+    @staticmethod
+    def _lock_orientation(adb: Adb) -> None:
+        """Trava a rotação na orientação natural da tela do AVD.
+
+        Sem isso o Android pode iniciar em retrato por causa dos sensores
+        virtuais do emulador, deixando o conteúdo pequeno e centralizado na
+        janela paisagem.
+        """
+        try:
+            adb.shell(["settings", "put", "system", "accelerometer_rotation", "0"], check=False)
+            adb.shell(["settings", "put", "system", "user_rotation", "0"], check=False)
+        except SpookDroidError:
+            return
+
     # ------------------------------------------------------------ diagnóstico
     def availability(self) -> EngineAvailability:
         sdk = self._sdk()
@@ -357,8 +371,10 @@ class AvdEngine(Engine):
 
         st = self.status(device)
         if st.state == "running":
-            # garante o furo da câmera desligado mesmo em AVDs antigos/já abertos
-            self._hide_cutout(Adb(st.serial, adb_path))
+            # garante a tela ajustada mesmo em AVDs antigos/já abertos
+            adb = Adb(st.serial, adb_path)
+            self._hide_cutout(adb)
+            self._lock_orientation(adb)
             return st
         rt = self._read_runtime(device)
         if st.state == "booting" and rt:
@@ -443,6 +459,8 @@ class AvdEngine(Engine):
             raise EngineError(f"{exc}\nLog do emulador: {log_path}\n{tail(log_path, 800)}") from exc
         # tira o furo da câmera do perfil do aparelho (fica deslocado em 1920x1080 paisagem)
         self._hide_cutout(adb)
+        # trava em paisagem: o emulador pode iniciar em retrato pelos sensores virtuais
+        self._lock_orientation(adb)
         # se o processo morreu logo depois do boot, deixa o status refletir isso
         return self.status(device)
 

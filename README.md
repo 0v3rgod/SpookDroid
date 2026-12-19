@@ -81,6 +81,19 @@ update-desktop-database ~/.local/share/applications
 ícone ficar nítido em todos os contextos.) O atalho aparece na busca do Quickshell/launcher
 como "SpookDroid".
 
+A janela do emulador tem classe `Emulator`; para ela usar o mesmo ícone nos indicadores de
+workspace/dock do Quickshell, crie `~/.local/share/applications/Emulator.desktop`:
+
+```ini
+[Desktop Entry]
+Type=Application
+Name=SpookDroid
+Exec=/caminho/para/spookdroid/bin/spookdroid-start pixel
+Icon=spookdroid
+NoDisplay=true
+StartupWMClass=Emulator
+```
+
 ## Uso rápido
 
 ```bash
@@ -183,8 +196,11 @@ Chaves de configuração (`spookdroid config show`):
   240), preenchendo a área útil de notebooks 1080p; cada app abre nessa tela (apps que pedem
   retrato giram automaticamente). A janela do emulador é uma janela normal do Hyprland: fica
   tileada e **respeita a barra/limites do Quickshell**. Tela cheia de verdade só pelo atalho de
-  tela cheia do Hyprland (`SUPER+F`). O furo da câmera do perfil do aparelho é desligado no boot
-  (ele fica deslocado quando a tela é usada em paisagem).
+  tela cheia do Hyprland (`SUPER+F`). A rotação é travada na orientação natural do AVD no boot
+  (sem isso o Android pode iniciar em retrato e o conteúdo fica pequeno na janela paisagem) e o
+  furo da câmera do perfil do aparelho é desligado (ele fica deslocado em paisagem). Se outro
+  app estiver no mesmo workspace, o Hyprland divide a tela entre as janelas; a janela do
+  emulador em si abre no tamanho tileado disponível.
 - **GPU do AVD:** o SpookDroid usa sempre o mesmo modo de GPU (o do perfil) tanto com janela
   quanto em `--headless`. Trocar o renderer entre execuções faz o emulador descartar o
   userdata e recomeçar "from scratch" (perdendo apps instalados). Não mude `avd_gpu`
