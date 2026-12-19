@@ -133,11 +133,19 @@ class AvdEngine(Engine):
         virtuais do emulador, deixando o conteúdo pequeno e centralizado na
         janela paisagem.
         """
-        try:
-            adb.shell(["settings", "put", "system", "accelerometer_rotation", "0"], check=False)
-            adb.shell(["settings", "put", "system", "user_rotation", "0"], check=False)
-        except SpookDroidError:
-            return
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            try:
+                adb.shell(["settings", "put", "system", "accelerometer_rotation", "0"], check=False)
+                adb.shell(["settings", "put", "system", "user_rotation", "0"], check=False)
+                value = adb.shell(
+                    ["settings", "get", "system", "accelerometer_rotation"], check=False
+                ).strip()
+            except SpookDroidError:
+                return
+            if value == "0":
+                return
+            time.sleep(1)
 
     # ------------------------------------------------------------ diagnóstico
     def availability(self) -> EngineAvailability:

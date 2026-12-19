@@ -202,10 +202,10 @@ Chaves de configuração (`spookdroid config show`):
   app estiver no mesmo workspace, o Hyprland divide a tela entre as janelas; a janela do
   emulador em si abre no tamanho tileado disponível.
 - **GPU do AVD:** o SpookDroid usa sempre o mesmo modo de GPU (o do perfil) tanto com janela
-  quanto em `--headless`. Trocar o renderer entre execuções faz o emulador descartar o
-  userdata e recomeçar "from scratch" (perdendo apps instalados). Não mude `avd_gpu`
-  (ou `--gpu`) de um AVD já usado. Neste host, `auto` resolve para Vulkan lavapipe +
-  GLES swangle.
+  quanto em `--headless`. Trocar o renderer descarta o snapshot (o próximo boot é completo)
+  e pode invalidar o userdata; não mude `avd_gpu` (ou `--gpu`) de um AVD já usado sem backup.
+  Neste host (RTX 3050), `avd_gpu = host` usa a GPU de verdade; `auto` cai para renderização
+  por software (Vulkan lavapipe + GLES swangle) e deixa a interface lenta.
 - **Headless x janela:** o AVD pode alternar entre headless e janela mantendo os dados, desde
   que a GPU seja a mesma. `spookdroid ui` com o AVD rodando em headless orienta a parar e
   iniciar sem `--headless`. O `stop` encerra o emulador de forma limpa e o snapshot
