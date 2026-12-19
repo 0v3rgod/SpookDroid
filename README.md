@@ -61,6 +61,26 @@ spookdroid --version
 
 Opcionalmente, `pip install -e .` instala o entry point `spookdroid` (sem dependências).
 
+## Atalho no desktop
+
+`bin/spookdroid-start [dispositivo]` (padrão: `pixel`) inicia o AVD com janela ou foca a
+janela principal se ele já estiver rodando; se estiver em headless, reinicia com janela. Ele
+**não força tela cheia** — a janela respeita o Quickshell; tela cheia é só pelo atalho do
+Hyprland (`SUPER+F`).
+
+O atalho SpookDroid usa `assets/spookdroid.png` (ícone redondo) e fica em
+`~/.local/share/applications/spookdroid.desktop`:
+
+```bash
+ln -sf "$PWD/bin/spookdroid-start" ~/.local/bin/spookdroid-start
+install -Dm644 assets/spookdroid.png ~/.local/share/icons/hicolor/512x512/apps/spookdroid.png
+update-desktop-database ~/.local/share/applications
+```
+
+(Instale também os tamanhos 16–256 px em `~/.local/share/icons/hicolor/<N>x<N>/apps/` para o
+ícone ficar nítido em todos os contextos.) O atalho aparece na busca do Quickshell/launcher
+como "SpookDroid".
+
 ## Uso rápido
 
 ```bash
@@ -80,6 +100,8 @@ spookdroid screenshot pixel -o tela.png
 spookdroid shell -d pixel getprop ro.build.version.release
 
 spookdroid stop pixel          # encerra o AVD (o snapshot é salvo)
+
+./bin/spookdroid-start pixel   # atalho gráfico: inicia/foca a janela (sem forçar tela cheia)
 ```
 
 ### F-Droid e APKs
@@ -149,17 +171,20 @@ Chaves de configuração (`spookdroid config show`):
 | `avd_ram_mb` / `avd_cores` | `4096` / `4` | RAM e CPUs dos AVDs. |
 | `avd_gpu` | `auto` | Modo de GPU (`auto`, `host`, `swiftshader_indirect`...). |
 | `avd_data_size` | `8G` | Tamanho da partição de dados. |
+| `avd_screen_width` / `avd_screen_height` | `1920` / `1080` | Resolução do Android (paisagem 1080p). |
+| `avd_screen_density` | `240` | Densidade (DPI) da tela do Android. |
+| `avd_orientation` | `landscape` | Orientação inicial (`landscape` ou `portrait`). |
 | `fdroid_index_url` / `fdroid_repo_url` | `https://f-droid.org/repo/...` | URLs do catálogo F-Droid. |
 | `cache_ttl_hours` | `24` | Validade do cache do índice F-Droid. |
 
 ## Notas importantes
 
-- **Tela, janela e apps:** o Android aparece inteiro na janela do emulador, na resolução do
-  aparelho virtual (ex.: Pixel 7 em retrato, 1080×2400), e cada app abre ocupando essa tela
-  (apps/jogos que pedem paisagem giram automaticamente). A janela não vira widescreen ao
-  maximizar: o Android é escalado mantendo a proporção do aparelho. Para ocupar melhor a tela
-  do notebook, crie um AVD com perfil de tablet/dobrável (`create tablet --profile ...`) ou
-  use rotação de tela; a personalização de resolução/DPI fica para as próximas etapas.
+- **Tela, janela e apps:** os AVDs são criados com tela de **1920×1080 em paisagem** (densidade
+  240), preenchendo a área útil de notebooks 1080p; cada app abre nessa tela (apps que pedem
+  retrato giram automaticamente). A janela do emulador é uma janela normal do Hyprland: fica
+  tileada e **respeita a barra/limites do Quickshell**. Tela cheia de verdade só pelo atalho de
+  tela cheia do Hyprland (`SUPER+F`). O furo da câmera do perfil do aparelho é desligado no boot
+  (ele fica deslocado quando a tela é usada em paisagem).
 - **GPU do AVD:** o SpookDroid usa sempre o mesmo modo de GPU (o do perfil) tanto com janela
   quanto em `--headless`. Trocar o renderer entre execuções faz o emulador descartar o
   userdata e recomeçar "from scratch" (perdendo apps instalados). Não mude `avd_gpu`
@@ -197,6 +222,8 @@ Estrutura:
 
 ```
 bin/spookdroid              launcher sem pip
+bin/spookdroid-start        atalho gráfico (inicia/foca o AVD; não força tela cheia)
+assets/spookdroid.png       ícone redondo do atalho
 spookdroid/
   cli.py                    comandos (argparse), resolução de dispositivo/pacote
   term.py                   tabelas/painéis/cores ANSI com biblioteca padrão

@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# Atalho gráfico do SpookDroid: inicia o AVD (padrão: pixel) com janela ou
+# foca a janela do emulador se ele já estiver aberto.
+# Usa bash + Python stdlib (para ler o JSON do hyprctl); hyprctl e notify-send são opcionais.
+set -u
+
+ROOT="$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)"
+CLI="$ROOT/bin/spookdroid"
+DEVICE="${1:-pixel}"
+DATA_DIR="${SPOOKDROID_HOME:-$HOME/.local/share/spookdroid}"
+LOG_DIR="$DATA_DIR/logs"
+LOG="$LOG_DIR/gui.log"
+RUNTIME="$DATA_DIR/run/${DEVICE//[^A-Za-z0-9_.-]/_}.json"
+mkdir -p "$LOG_DIR"
+
+notify_error() {
+    local msg
+    msg="$(tail -n 5 "$LOG" 2>/dev/null | tr '\n' ' ' | cut -c1-220)"
+    if command -v notify-send >/dev/null 2>&1; then
+        notify-send -a SpookDroid "SpookDroid: falha ao iniciar $DEVICE" "$msg" >/dev/null 2>&1 || true
+    fi
+}
+
+# Encontra a janela principal do emulador (classe Emulator, título "Android Emulator - ...")
+# e a foca. No Hyprland 0.57+ com config Lua o dispatcher é hl.dsp.focus({window=...});
+# em configs clássicas, usa focuswindow.
+focus_emulator() {
+    command -v hyprctl >/dev/null 2>&1 || return 0
+    local addr="" fallback="" out="" principal="" i
+    # Aguarda a janela principal ("Android Emulator - ...") aparecer (ela pode
+    # demorar alguns instantes depois do boot); se não aparecer, usa a maior
+    # janela da classe Emulator como fallback.
+    for ((i = 0; i < 30; i++)); do
+        out="$(hyprctl clients -j 2>/dev/null | python3 -c '
+import json, sys
+try:
+    clients = json.load(sys.stdin)
+except Exception:
+    clients = []
+emus = [c for c in clients if c.get("class") == "Emulator"]
+main = [c for c in emus if "Android Emulator" in (c.get("title") or "")]
+def area(c):
+    size = c.get("size") or [0, 0]
+    return size[0] * size[1]
+fallback = sorted(emus, key=area, reverse=True)[0].get("address", "") if emus else ""
+principal = main[0].get("address", "") if main else ""
+print(f"{principal}\t{fallback}")
+' 2>/dev/null || true)"
+        principal="${out%%$'\t'*}"
+        if [ -n "$principal" ]; then
+            addr="$principal"
+            break
+        fi
+        local fb="${out#*$'\t'}"
+        [ -n "$fb" ] && fallback="$fb"
+        sleep 0.5
+    done
+    addr="${addr:-$fallback}"
+    [ -n "$addr" ] || return 0
+    if hyprctl dispatch "hl.dsp.focus({window = \"address:$addr\"})" >/dev/null 2>&1; then
+        return 0
+    fi
+    # Hyprland com config clássica.
+    hyprctl dispatch focuswindow "address:$addr" >/dev/null 2>&1 || true
+}
+
+# Inicia (ou confirma que já está rodando). Se estiver em headless, alterna para janela.
+if "$CLI" start "$DEVICE" >"$LOG" 2>&1; then
+    if [ -f "$RUNTIME" ] && python3 -c '
+import json, sys
+try:
+    rt = json.load(open(sys.argv[1]))
+except Exception:
+    sys.exit(1)
+sys.exit(0 if rt.get("headless") else 1)
+' "$RUNTIME" 2>/dev/null; then
+        {
+            "$CLI" stop "$DEVICE"
+            "$CLI" start "$DEVICE"
+        } >>"$LOG" 2>&1 || { notify_error; exit 1; }
+    fi
+else
+    notify_error
+    exit 1
+fi
+
+focus_emulator
+exit 0

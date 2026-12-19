@@ -38,6 +38,27 @@ from .base import Engine, StatusCallback
 
 NAME_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,40}$")
 
+# Overlays de emulação de aparelho (ex.: Pixel 7) que desenham o furo da câmera.
+# Numa tela 1920x1080 paisagem o furo fica fora de posição (foi definido para a
+# largura de retrato); desligar esses overlays deixa a tela sem a câmera.
+CUTOUT_OVERLAY_PREFIXES = (
+    "com.android.internal.emulation.",
+    "com.android.systemui.emulation.",
+)
+
+
+def cutout_overlays(listing: str) -> list[str]:
+    """Overlays de emulação ativos a partir da saída de ``cmd overlay list``."""
+    active: list[str] = []
+    for line in listing.splitlines():
+        line = line.strip()
+        if not line.startswith("[x]"):
+            continue
+        package = line[3:].strip()
+        if package.startswith(CUTOUT_OVERLAY_PREFIXES):
+            active.append(package)
+    return active
+
 
 def _patch_avd_config(cfg_path: Path, updates: dict[str, str]) -> None:
     lines = cfg_path.read_text().splitlines() if cfg_path.exists() else []
@@ -92,6 +113,17 @@ class AvdEngine(Engine):
         if not cmd:
             return True
         return "qemu" in cmd or "emulator" in cmd
+
+    @staticmethod
+    def _hide_cutout(adb: Adb) -> None:
+        """Desliga os overlays de emulação que desenham o furo da câmera."""
+        try:
+            listing = adb.shell(["cmd", "overlay", "list"], check=False)
+        except SpookDroidError:
+            return
+        overlays = cutout_overlays(listing)
+        if overlays:
+            adb.shell(["cmd", "overlay", "disable", *overlays], check=False)
 
     # ------------------------------------------------------------ diagnóstico
     def availability(self) -> EngineAvailability:
@@ -174,6 +206,16 @@ class AvdEngine(Engine):
         cores = int(cores or self.cfg.avd_cores)
         gpu = gpu or self.cfg.avd_gpu
         data_size = data_size or self.cfg.avd_data_size
+        screen_width = int(self.cfg.avd_screen_width)
+        screen_height = int(self.cfg.avd_screen_height)
+        screen_density = int(self.cfg.avd_screen_density)
+        orientation = (self.cfg.avd_orientation or "landscape").strip().lower()
+        if min(screen_width, screen_height, screen_density) <= 0:
+            raise DeviceError(
+                "avd_screen_width, avd_screen_height e avd_screen_density devem ser maiores que zero"
+            )
+        if orientation not in ("portrait", "landscape"):
+            raise DeviceError("avd_orientation deve ser 'portrait' ou 'landscape'")
         avd_name = f"spookdroid_{name}"
 
         missing: list[str] = []
@@ -213,6 +255,10 @@ class AvdEngine(Engine):
             "hw.gpu.mode": gpu,
             "showDeviceFrame": "no",
             "disk.dataPartition.size": data_size,
+            "hw.lcd.width": str(screen_width),
+            "hw.lcd.height": str(screen_height),
+            "hw.lcd.density": str(screen_density),
+            "hw.initialOrientation": orientation,
         }
         if "playstore" in parts["variant"]:
             updates["PlayStore.enabled"] = "true"
@@ -229,6 +275,10 @@ class AvdEngine(Engine):
             "cores": cores,
             "gpu": gpu,
             "data_size": data_size,
+            "screen_width": screen_width,
+            "screen_height": screen_height,
+            "screen_density": screen_density,
+            "orientation": orientation,
         }
         return Device(name=name, engine=self.id, profile=profile)
 
@@ -307,6 +357,8 @@ class AvdEngine(Engine):
 
         st = self.status(device)
         if st.state == "running":
+            # garante o furo da câmera desligado mesmo em AVDs antigos/já abertos
+            self._hide_cutout(Adb(st.serial, adb_path))
             return st
         rt = self._read_runtime(device)
         if st.state == "booting" and rt:
@@ -389,6 +441,8 @@ class AvdEngine(Engine):
             adb.wait_ready(timeout=timeout, poll=2.0, on_tick=tick, abort_check=abort_reason)
         except AdbError as exc:
             raise EngineError(f"{exc}\nLog do emulador: {log_path}\n{tail(log_path, 800)}") from exc
+        # tira o furo da câmera do perfil do aparelho (fica deslocado em 1920x1080 paisagem)
+        self._hide_cutout(adb)
         # se o processo morreu logo depois do boot, deixa o status refletir isso
         return self.status(device)
 

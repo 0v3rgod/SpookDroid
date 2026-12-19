@@ -34,6 +34,11 @@ class Config:
     avd_cores: int = 4
     avd_gpu: str = "auto"
     avd_data_size: str = "8G"
+    # tela do Android: 1920x1080 paisagem preenche a tela de notebooks 1080p
+    avd_screen_width: int = 1920
+    avd_screen_height: int = 1080
+    avd_screen_density: int = 240
+    avd_orientation: str = "landscape"
 
     # catálogo F-Droid
     fdroid_index_url: str = "https://f-droid.org/repo/index-v2.json"
