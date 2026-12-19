@@ -6,7 +6,7 @@ class SpookDroidError(Exception):
 
 
 class EngineError(SpookDroidError):
-    """Falha ao falar com o motor do emulador (AVD/Waydroid)."""
+    """Falha ao falar com o motor do emulador (AVD/QEMU)."""
 
 
 class AdbError(EngineError):

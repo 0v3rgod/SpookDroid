@@ -1,22 +1,17 @@
 """SpookDroid — emulador Android gerenciável pela linha de comando.
 
-Motores: avd (Android Emulator oficial, QEMU/KVM, imagens com Play Store) e
-waydroid (Android em container). Apps: Play Store, F-Droid e APKs locais/URL.
+Usa apenas a biblioteca padrão do Python (argparse) e o Android SDK oficial
+(Android Emulator QEMU/KVM, adb, aapt2). Apps: Play Store, F-Droid e APKs
+locais/URL, inclusive bundles .xapk/.apks/.apkm.
 """
 
 from __future__ import annotations
 
+import argparse
 import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Annotated, Optional
-
-import typer
-from rich.console import Console
-from rich.markup import escape as esc
-from rich.panel import Panel
-from rich.table import Table
 
 from . import __version__
 from .adb import Adb
@@ -33,65 +28,43 @@ from .config import (
 from .doctor import collect_checks
 from .engines import ENGINES, PLAY_STORE_PACKAGE, Engine, build_engine
 from .engines.avd import AvdEngine
-from .engines.waydroid import WaydroidEngine
 from .errors import DeviceError, EngineError, InstallError, SpookDroidError
 from .models import Device, DeviceState, EngineStatus
 from .registry import Registry
+from .term import Console, panel, table
 from .util import human_size
 
-console = Console(highlight=False)
-err_console = Console(stderr=True, highlight=False)
-
-app = typer.Typer(
-    add_completion=False,
-    no_args_is_help=True,
-    rich_markup_mode="rich",
-    help=(
-        "Emulador Android gerenciável pela linha de comando.\n\n"
-        "Motores: [bold]avd[/bold] (Android Emulator oficial, QEMU/KVM, com Play Store) e "
-        "[bold]waydroid[/bold] (Android em container). "
-        "Apps: Play Store, F-Droid e APKs locais/URL (inclusive .xapk/.apks/.apkm)."
-    ),
-)
-
-STATE_STYLE = {
-    "running": "bold green",
-    "frozen": "yellow",
-    "booting": "cyan",
-    "stopped": "dim",
-    "unavailable": "red",
-}
+console = Console()
+err_console = Console(stderr=True)
 
 _STATE: dict = {}
 
 
 # --------------------------------------------------------------------- helpers
+def _drop_unknown_devices(cfg: Config, paths: Paths, reg: Registry) -> None:
+    stale = [(name, dev.engine) for name, dev in reg.devices.items() if dev.engine not in ENGINES]
+    if not stale:
+        return
+    for name, engine_id in stale:
+        del reg.devices[name]
+        console.print(
+            f"aviso: dispositivo '{name}' removido do registro (motor '{engine_id}' não está mais disponível).",
+            color="yellow",
+        )
+    if cfg.default_device in {name for name, _ in stale}:
+        cfg.default_device = None
+        save_config(cfg, paths)
+    reg.save()
+
+
 def _load_state() -> tuple[Config, Paths, Registry]:
     if "ctx" not in _STATE:
         paths = resolve_paths()
         cfg = load_config(paths)
         reg = Registry(paths)
-        _bootstrap(cfg, paths, reg)
+        _drop_unknown_devices(cfg, paths, reg)
         _STATE["ctx"] = (cfg, paths, reg)
     return _STATE["ctx"]
-
-
-def _bootstrap(cfg: Config, paths: Paths, reg: Registry) -> None:
-    """Registra o Waydroid automaticamente se ele estiver instalado."""
-    if "waydroid" in reg.devices:
-        return
-    if any(dev.engine == "waydroid" for dev in reg.devices.values()):
-        return
-    wd = WaydroidEngine(cfg, paths)
-    if wd.availability().available:
-        reg.add(
-            Device(
-                name="waydroid",
-                engine="waydroid",
-                profile={"image": "Waydroid (container Android)"},
-                auto=True,
-            )
-        )
 
 
 def _engine(dev: Device, cfg: Config, paths: Paths) -> Engine:
@@ -119,15 +92,22 @@ def _resolve_device(name: str | None, cfg: Config, reg: Registry, paths: Paths) 
     # nenhum dispositivo ainda: tenta provisionar o AVD padrão automaticamente
     avd = AvdEngine(cfg, paths)
     if avd.availability().available:
-        console.print("[dim]Nenhum dispositivo cadastrado; criando 'pixel' com o AVD padrão...[/dim]")
-        with console.status("Preparando o primeiro AVD...", spinner="dots") as status:
-            dev = avd.create_device("pixel", on_status=lambda m: status.update(f"[bold]{esc(m)}[/bold]"))
+        console.print("Nenhum dispositivo cadastrado; criando 'pixel' com o AVD padrão...", color="dim")
+        console.update("Preparando o primeiro AVD...")
+
+        def tick(msg: str) -> None:
+            console.update(msg)
+
+        try:
+            dev = avd.create_device("pixel", on_status=tick)
+        finally:
+            console.clear_line()
         reg.add(dev)
         cfg.default_device = "pixel"
         save_config(cfg, paths)
         return dev
     raise DeviceError(
-        "nenhum dispositivo disponível: instale o Android SDK (motor avd) ou o Waydroid e rode 'spookdroid doctor'"
+        "nenhum dispositivo disponível: instale o Android SDK e rode 'spookdroid doctor'"
     )
 
 
@@ -144,27 +124,24 @@ def _ensure_running(
         return st
     if not quiet:
         if st.state == "frozen":
-            console.print(f"[dim]'{dev.name}' está suspenso; acordando...[/dim]")
+            console.print(f"'{dev.name}' está suspenso; acordando...", color="dim")
         elif st.state == "booting":
-            console.print(f"[dim]'{dev.name}' já está iniciando; aguardando...[/dim]")
+            console.print(f"'{dev.name}' já está iniciando; aguardando...", color="dim")
         else:
-            console.print(f"[dim]'{dev.name}' está parado; iniciando...[/dim]")
-    with console.status(f"Iniciando {dev.name}...", spinner="dots") as status:
-        st = eng.start(
-            dev,
-            headless=headless,
-            timeout=timeout,
-            on_status=lambda m: status.update(f"[bold]{esc(m)}[/bold]"),
-        )
+            console.print(f"'{dev.name}' está parado; iniciando...", color="dim")
+
+    def on_status(msg: str) -> None:
+        console.update(f"Iniciando {dev.name}: {msg}")
+
+    try:
+        st = eng.start(dev, headless=headless, timeout=timeout, on_status=on_status)
+    finally:
+        console.clear_line()
     if st.state != "running":
         raise EngineError(
             f"'{dev.name}' não ficou pronto (estado: {DeviceState.label(st.state)}). {st.detail}"
         )
     return st
-
-
-def _state_markup(state: str) -> str:
-    return f"[{STATE_STYLE.get(state, 'white')}]{DeviceState.label(state)}[/]"
 
 
 def _resolve_package(query: str, adb: Adb, reg: Registry) -> str:
@@ -190,304 +167,209 @@ def _resolve_package(query: str, adb: Adb, reg: Registry) -> str:
 
 
 # ---------------------------------------------------------------------- comandos
-@app.callback()
-def _callback(
-    version: Annotated[
-        bool,
-        typer.Option("--version", "-V", help="Mostra a versão e sai.", is_eager=True),
-    ] = False,
-) -> None:
-    if version:
-        console.print(f"spookdroid {__version__}")
-        raise typer.Exit()
-
-
-@app.command()
-def doctor(
-    strict: Annotated[bool, typer.Option("--strict", help="Sai com código 1 se alguma checagem falhar.")] = False,
-) -> None:
-    """Verifica KVM, ADB, Android SDK, emulador, imagem Play Store, Waydroid e disco."""
+def cmd_doctor(args: argparse.Namespace) -> None:
     cfg, paths, _reg = _load_state()
     checks = collect_checks(cfg, paths)
-    table = Table(title="SpookDroid · diagnóstico do ambiente", title_justify="left", header_style="bold")
-    table.add_column("Checagem")
-    table.add_column("Status")
-    table.add_column("Detalhes")
-    icons = {
-        "ok": "[green]✓ ok[/green]",
-        "warn": "[yellow]! atenção[/yellow]",
-        "fail": "[red]✗ falha[/red]",
-    }
-    for check in checks:
-        table.add_row(esc(check.name), icons.get(check.status, check.status), esc(check.detail))
-    console.print(table)
+    icons = {"ok": "✓ ok", "warn": "! atenção", "fail": "✗ falha"}
+    rows = [(c.name, icons.get(c.status, c.status), c.detail) for c in checks]
+    table(["Checagem", "Status", "Detalhes"], rows, title="SpookDroid · diagnóstico do ambiente", out=console)
     hints = [c for c in checks if c.hint and c.status != "ok"]
     if hints:
-        console.print("\n[bold]Dicas:[/bold]")
+        console.print("\nDicas:")
         for check in hints:
-            console.print(f"  [yellow]•[/yellow] [bold]{esc(check.name)}[/bold]: {esc(check.hint)}")
-    if strict and any(c.status == "fail" for c in checks):
-        raise typer.Exit(code=1)
+            console.print(f"  • {check.name}: {check.hint}", color="yellow")
+    if args.strict and any(c.status == "fail" for c in checks):
+        raise SystemExit(1)
 
 
-@app.command()
-def engines() -> None:
-    """Lista os motores de emulação (AVD/QEMU e Waydroid) e se estão prontos."""
+def cmd_engines(args: argparse.Namespace) -> None:
     cfg, paths, _reg = _load_state()
-    table = Table(title="Motores disponíveis", title_justify="left", header_style="bold")
-    table.add_column("ID")
-    table.add_column("Motor")
-    table.add_column("Disponível")
-    table.add_column("Detalhes")
+    rows = []
     for engine_id, cls in ENGINES.items():
         eng = cls(cfg, paths)
         avail = eng.availability()
-        table.add_row(
-            engine_id,
-            esc(eng.label),
-            "[green]sim[/green]" if avail.available else "[red]não[/red]",
-            esc(f"{avail.summary} — {avail.detail}" if avail.detail else avail.summary),
-        )
-    console.print(table)
+        detail = f"{avail.summary} — {avail.detail}" if avail.detail else avail.summary
+        rows.append((engine_id, eng.label, "sim" if avail.available else "não", detail))
+    table(["ID", "Motor", "Disponível", "Detalhes"], rows, title="Motores disponíveis", out=console)
     console.print(
-        "[dim]avd = Android Emulator oficial (QEMU/KVM; a imagem google_apis_playstore traz a Play Store) · "
-        "waydroid = Android em container (leve, usa o kernel do host)[/dim]"
+        "avd = Android Emulator oficial (QEMU/KVM; a imagem google_apis_playstore traz a Play Store)",
+        color="dim",
     )
 
 
-@app.command()
-def devices() -> None:
-    """Lista os dispositivos cadastrados e o estado atual de cada um."""
+def cmd_devices(args: argparse.Namespace) -> None:
     cfg, paths, reg = _load_state()
-    table = Table(title="Dispositivos", title_justify="left", header_style="bold")
-    for col in ("", "Nome", "Motor", "Estado", "ADB", "Android", "Detalhes"):
-        table.add_column(col)
     if not reg.devices:
-        console.print("[yellow]Nenhum dispositivo cadastrado.[/yellow] Crie um com: spookdroid create pixel")
+        console.print("Nenhum dispositivo cadastrado. Crie um com: spookdroid create pixel", color="yellow")
+        return
     default = _effective_default(cfg, reg)
+    rows = []
     for name, dev in reg.devices.items():
         eng = _engine(dev, cfg, paths)
         st = eng.status(dev)
-        mark = "[green]●[/green]" if name == default else ""
-        table.add_row(
-            mark,
-            esc(name),
-            dev.engine,
-            _state_markup(st.state),
-            esc(st.serial or "—"),
-            esc(st.android or "—"),
-            esc(st.detail),
+        rows.append(
+            (
+                "●" if name == default else "",
+                name,
+                dev.engine,
+                DeviceState.label(st.state),
+                st.serial or "—",
+                st.android or "—",
+                st.detail,
+            )
         )
-    console.print(table)
-    console.print("[dim]● = dispositivo padrão. Use -d/--device <nome> para escolher outro.[/dim]")
+    table(
+        ["", "Nome", "Motor", "Estado", "ADB", "Android", "Detalhes"],
+        rows,
+        title="Dispositivos",
+        out=console,
+    )
+    console.print("● = dispositivo padrão. Use -d/--device <nome> para escolher outro.", color="dim")
 
 
-@app.command()
-def create(
-    name: Annotated[str, typer.Argument(help="Nome do dispositivo (ex.: pixel, trabalho).")],
-    engine: Annotated[
-        str,
-        typer.Option("--engine", "-e", help="Motor: avd (padrão, QEMU/KVM com Play Store) ou waydroid (container)."),
-    ] = "avd",
-    image: Annotated[
-        Optional[str],
-        typer.Option("--image", help="ID da system image (ex.: system-images;android-36;google_apis_playstore;x86_64)."),
-    ] = None,
-    profile: Annotated[
-        Optional[str],
-        typer.Option("--profile", help="Perfil de hardware do AVD (avdmanager -d): pixel_7, pixel_5, medium_phone..."),
-    ] = None,
-    ram: Annotated[Optional[int], typer.Option("--ram", help="RAM do AVD em MB.")] = None,
-    cores: Annotated[Optional[int], typer.Option("--cores", help="Núcleos de CPU do AVD.")] = None,
-    gpu: Annotated[Optional[str], typer.Option("--gpu", help="GPU do AVD: auto, host, swiftshader_indirect.")] = None,
-    data_size: Annotated[Optional[str], typer.Option("--data-size", help="Tamanho da partição de dados (ex.: 8G).")] = None,
-    default: Annotated[bool, typer.Option("--default", help="Definir como dispositivo padrão.")] = False,
-    no_install: Annotated[bool, typer.Option("--no-install", help="Não baixar pacotes ausentes do SDK automaticamente.")] = False,
-) -> None:
-    """Cria um dispositivo: AVD (Android Emulator) ou alias para o Waydroid."""
+def cmd_create(args: argparse.Namespace) -> None:
     cfg, paths, reg = _load_state()
-    if engine not in ENGINES:
-        raise DeviceError(f"motor desconhecido: '{engine}' (use: {', '.join(ENGINES)})")
-    if name in reg.devices:
-        raise DeviceError(f"já existe um dispositivo chamado '{name}'")
-
-    if engine == "waydroid":
-        wd = WaydroidEngine(cfg, paths)
-        avail = wd.availability()
-        if not avail.available:
-            raise EngineError("Waydroid não está instalado/utilizável: " + avail.detail)
-        existing = [d.name for d in reg.devices.values() if d.engine == "waydroid"]
-        if existing:
-            raise DeviceError(f"o Waydroid só tem uma instância; já existe o dispositivo '{existing[0]}'")
-        reg.add(Device(name=name, engine="waydroid", profile={"image": "Waydroid (container Android)"}))
-        console.print(f"[green]✓[/green] Dispositivo '{esc(name)}' criado (motor Waydroid).")
-        if default or cfg.default_device is None:
-            cfg.default_device = name
-            save_config(cfg, paths)
-            console.print(f"[dim]Dispositivo padrão: {name}[/dim]")
-        return
-
+    if args.name in reg.devices:
+        raise DeviceError(f"já existe um dispositivo chamado '{args.name}'")
     avd = AvdEngine(cfg, paths)
-    with console.status("Preparando o AVD...", spinner="dots") as status:
+    console.update("Preparando o AVD...")
+
+    def tick(msg: str) -> None:
+        console.update(msg)
+
+    try:
         dev = avd.create_device(
-            name,
-            image=image,
-            hw_device=profile,
-            ram_mb=ram,
-            cores=cores,
-            gpu=gpu,
-            data_size=data_size,
-            install=not no_install,
-            on_status=lambda m: status.update(f"[bold]{esc(m)}[/bold]"),
+            args.name,
+            image=args.image,
+            hw_device=args.profile,
+            ram_mb=args.ram,
+            cores=args.cores,
+            gpu=args.gpu,
+            data_size=args.data_size,
+            install=not args.no_install,
+            on_status=tick,
         )
+    finally:
+        console.clear_line()
     reg.add(dev)
-    if default or cfg.default_device is None:
-        cfg.default_device = name
+    if args.default or cfg.default_device is None:
+        cfg.default_device = args.name
         save_config(cfg, paths)
     p = dev.profile
-    console.print(f"[green]✓[/green] Dispositivo '{esc(name)}' criado (AVD [bold]{esc(p['avd_name'])}[/bold]).")
+    console.print(f"✓ Dispositivo '{args.name}' criado (AVD {p['avd_name']}).", color="green")
     console.print(
-        f"  Android {p['api']} · {esc(p['variant'])} · {esc(p['abi'])} · perfil {esc(p['device'])} · "
-        f"{p['ram_mb']} MB RAM · {p['cores']} CPUs · GPU {esc(p['gpu'])} · dados {esc(p['data_size'])}"
+        f"  Android {p['api']} · {p['variant']} · {p['abi']} · perfil {p['device']} · "
+        f"{p['ram_mb']} MB RAM · {p['cores']} CPUs · GPU {p['gpu']} · dados {p['data_size']}"
     )
-    console.print(f"[dim]Próximos passos: spookdroid start {esc(name)}  →  spookdroid store {esc(name)}[/dim]")
+    console.print(f"Próximos passos: spookdroid start {args.name}  →  spookdroid store {args.name}", color="dim")
 
 
-@app.command()
-def start(
-    device: Annotated[Optional[str], typer.Argument(help="Dispositivo (padrão: o dispositivo padrão).")] = None,
-    headless: Annotated[bool, typer.Option("--headless", help="AVD: iniciar sem janela (automação/testes).")] = False,
-    timeout: Annotated[int, typer.Option("--timeout", "-t", help="Segundos máximos aguardando o boot.")] = 600,
-) -> None:
-    """Liga o dispositivo (ou acorda o Waydroid) e espera o Android ficar pronto."""
+def cmd_start(args: argparse.Namespace) -> None:
     cfg, paths, reg = _load_state()
-    dev = _resolve_device(device, cfg, reg, paths)
+    dev = _resolve_device(args.device, cfg, reg, paths)
     eng = _engine(dev, cfg, paths)
     st = eng.status(dev)
     if st.state == "running":
         extra = f", Android {st.android}" if st.android else ""
-        console.print(f"[green]●[/green] '{esc(dev.name)}' já está rodando ({esc(st.serial or '?')}{extra}).")
+        console.print(f"● '{dev.name}' já está rodando ({st.serial or '?'}{extra}).", color="green")
         return
     if st.state == "frozen":
-        console.print(f"[dim]'{esc(dev.name)}' está suspenso; acordando...[/dim]")
+        console.print(f"'{dev.name}' está suspenso; acordando...", color="dim")
     elif st.state == "booting":
-        console.print(f"[dim]'{esc(dev.name)}' já está iniciando; aguardando...[/dim]")
+        console.print(f"'{dev.name}' já está iniciando; aguardando...", color="dim")
     else:
-        console.print(f"Iniciando '{esc(dev.name)}' ({esc(eng.label)})...")
-    with console.status("Iniciando...", spinner="dots") as status:
-        st = eng.start(
-            dev,
-            headless=headless,
-            timeout=timeout,
-            on_status=lambda m: status.update(f"[bold]{esc(m)}[/bold]"),
-        )
-    extra = f", Android {esc(st.android)}" if st.android else ""
+        console.print(f"Iniciando '{dev.name}' ({eng.label})...")
+
+    def on_status(msg: str) -> None:
+        console.update(f"Iniciando {dev.name}: {msg}")
+
+    try:
+        st = eng.start(dev, headless=args.headless, timeout=args.timeout, on_status=on_status)
+    finally:
+        console.clear_line()
+    extra = f", Android {st.android}" if st.android else ""
     console.print(
-        f"[green]●[/green] '{esc(dev.name)}' pronto ({DeviceState.label(st.state)}, {esc(st.serial or '?')}{extra})."
+        f"● '{dev.name}' pronto ({DeviceState.label(st.state)}, {st.serial or '?'}{extra}).",
+        color="green",
     )
     console.print(
-        f"[dim]Próximos passos: spookdroid store {esc(dev.name)}  ·  spookdroid apps  ·  spookdroid ui {esc(dev.name)}[/dim]"
+        f"Próximos passos: spookdroid store {dev.name}  ·  spookdroid apps  ·  spookdroid ui {dev.name}",
+        color="dim",
     )
 
 
-@app.command()
-def stop(
-    device: Annotated[Optional[str], typer.Argument(help="Dispositivo (padrão: o dispositivo padrão).")] = None,
-) -> None:
-    """Desliga o dispositivo (AVD) ou encerra a sessão do Waydroid."""
+def cmd_stop(args: argparse.Namespace) -> None:
     cfg, paths, reg = _load_state()
-    dev = _resolve_device(device, cfg, reg, paths)
+    dev = _resolve_device(args.device, cfg, reg, paths)
     eng = _engine(dev, cfg, paths)
     msg = eng.stop(dev)
-    console.print(f"[green]✓[/green] {esc(msg)}")
+    console.print(f"✓ {msg}", color="green")
 
 
-@app.command()
-def status(
-    device: Annotated[Optional[str], typer.Argument(help="Dispositivo (padrão: o dispositivo padrão).")] = None,
-) -> None:
-    """Mostra o estado detalhado do dispositivo."""
+def cmd_status(args: argparse.Namespace) -> None:
     cfg, paths, reg = _load_state()
-    dev = _resolve_device(device, cfg, reg, paths)
+    dev = _resolve_device(args.device, cfg, reg, paths)
     eng = _engine(dev, cfg, paths)
     st = eng.status(dev)
     default = _effective_default(cfg, reg)
-    table = Table.grid(padding=(0, 2))
-    table.add_column(style="bold")
-    table.add_column()
-    table.add_row("Dispositivo", esc(dev.name) + (" [dim](padrão)[/dim]" if dev.name == default else ""))
-    table.add_row("Motor", f"{esc(eng.label)} [dim]({dev.engine})[/dim]")
-    table.add_row("Estado", _state_markup(st.state) + (f" — {esc(st.detail)}" if st.detail else ""))
-    table.add_row("ADB", esc(st.serial or "—"))
+    rows: list[tuple[str, str]] = [
+        ("Dispositivo", dev.name + (" (padrão)" if dev.name == default else "")),
+        ("Motor", f"{eng.label} ({dev.engine})"),
+        ("Estado", DeviceState.label(st.state) + (f" — {st.detail}" if st.detail else "")),
+        ("ADB", st.serial or "—"),
+    ]
     if st.state == "running" and st.serial:
         adb = eng.adb(dev)
         android = st.android or adb.android_version() or "?"
         sdk_int = adb.sdk_int()
-        table.add_row("Android", esc(f"{android}" + (f" (API {sdk_int})" if sdk_int else "")))
+        rows.append(("Android", f"{android}" + (f" (API {sdk_int})" if sdk_int else "")))
         try:
             ps = "instalada" if adb.is_installed(PLAY_STORE_PACKAGE) else "não instalada"
-            table.add_row("Play Store", ps)
-            count = len(adb.list_packages(third_party_only=True))
-            table.add_row("Apps de terceiros", str(count))
+            rows.append(("Play Store", ps))
+            rows.append(("Apps de terceiros", str(len(adb.list_packages(third_party_only=True)))))
         except SpookDroidError:
             pass
     if dev.profile.get("avd_name"):
-        table.add_row("AVD", f"{esc(dev.profile['avd_name'])} · imagem {esc(dev.profile.get('image', '?'))}")
+        rows.append(("AVD", f"{dev.profile['avd_name']} · imagem {dev.profile.get('image', '?')}"))
     elif dev.profile.get("image"):
-        table.add_row("Imagem", esc(dev.profile["image"]))
-    console.print(Panel(table, title=f"SpookDroid · {dev.name}", title_align="left", border_style="cyan"))
+        rows.append(("Imagem", str(dev.profile["image"])))
+    panel(f"SpookDroid · {dev.name}", rows, out=console)
 
 
-@app.command()
-def ui(
-    device: Annotated[Optional[str], typer.Argument(help="Dispositivo (padrão: o dispositivo padrão).")] = None,
-    timeout: Annotated[int, typer.Option("--timeout", "-t", help="Segundos máximos aguardando o boot, se precisar iniciar.")] = 600,
-) -> None:
-    """Mostra a janela do Android (AVD com janela; no Waydroid exibe a UI completa)."""
+def cmd_ui(args: argparse.Namespace) -> None:
     cfg, paths, reg = _load_state()
-    dev = _resolve_device(device, cfg, reg, paths)
+    dev = _resolve_device(args.device, cfg, reg, paths)
     eng = _engine(dev, cfg, paths)
     st = eng.status(dev)
     if st.state != "running":
-        _ensure_running(dev, eng, headless=False, timeout=timeout)
+        _ensure_running(dev, eng, headless=False, timeout=args.timeout)
     msg = eng.show_ui(dev)
-    console.print(f"[green]✓[/green] {esc(msg)}")
+    console.print(f"✓ {msg}", color="green")
 
 
-@app.command()
-def store(
-    device: Annotated[Optional[str], typer.Argument(help="Dispositivo (padrão: o dispositivo padrão).")] = None,
-    search: Annotated[Optional[str], typer.Option("--search", "-s", help="Abre a Play Store já buscando por este termo.")] = None,
-) -> None:
-    """Abre a Google Play Store no Android (opcionalmente com uma busca)."""
+def cmd_store(args: argparse.Namespace) -> None:
     cfg, paths, reg = _load_state()
-    dev = _resolve_device(device, cfg, reg, paths)
+    dev = _resolve_device(args.device, cfg, reg, paths)
     eng = _engine(dev, cfg, paths)
     _ensure_running(dev, eng)
-    msg = eng.open_store(dev, search)
-    console.print(f"[green]✓[/green] {esc(msg)}")
+    msg = eng.open_store(dev, args.search)
+    console.print(f"✓ {msg}", color="green")
     console.print(
-        "[dim]Na primeira vez, faça login com sua conta Google na própria Play Store (janela do Android). "
-        "A partir daí é só instalar apps normalmente por ela.[/dim]"
+        "Na primeira vez, faça login com sua conta Google na própria Play Store (janela do Android). "
+        "A partir daí é só instalar apps normalmente por ela.",
+        color="dim",
     )
 
 
-@app.command()
-def install(
-    targets: Annotated[list[str], typer.Argument(help="Arquivo(s) .apk/.xapk/.apks/.apkm ou URL(s) http(s).")],
-    device: Annotated[Optional[str], typer.Option("--device", "-d", help="Dispositivo alvo.")] = None,
-    reinstall: Annotated[bool, typer.Option("--reinstall/--no-reinstall", help="Substituir app já instalado (-r).")] = True,
-    grant: Annotated[bool, typer.Option("--grant/--no-grant", help="Conceder permissões runtime automaticamente (-g).")] = True,
-) -> None:
-    """Instala APKs (arquivo local, URL ou bundle com splits/OBB) no dispositivo."""
+def cmd_install(args: argparse.Namespace) -> None:
     cfg, paths, reg = _load_state()
-    dev = _resolve_device(device, cfg, reg, paths)
+    dev = _resolve_device(args.device, cfg, reg, paths)
     eng = _engine(dev, cfg, paths)
     _ensure_running(dev, eng)
     aapt2 = aapt2_for(cfg)
-    for target in targets:
+    for target in args.targets:
         if target.startswith(("http://", "https://")):
-            console.print(f"Baixando [bold]{esc(target)}[/bold]...")
+            console.print(f"Baixando {target}...")
             src = download_apk_url(target, cfg, paths, console)
         else:
             src = Path(target).expanduser()
@@ -505,11 +387,9 @@ def install(
                 details.append(f"{len(bundle.apks)} splits")
             if bundle.obbs:
                 details.append(f"{len(bundle.obbs)} OBB(s)")
-            console.print(
-                f"Instalando [bold]{esc(meta.label)}[/bold] ({' · '.join(esc(d) for d in details) or bundle.kind}) "
-                f"em '{esc(dev.name)}'..."
-            )
-            eng.install(dev, bundle.apks, bundle.obbs, reinstall=reinstall, grant=grant)
+            info = " · ".join(details) or bundle.kind
+            console.print(f"Instalando {meta.label} ({info}) em '{dev.name}'...")
+            eng.install(dev, bundle.apks, bundle.obbs, reinstall=args.reinstall, grant=args.grant)
             if meta.package:
                 reg.set_meta(
                     meta.package,
@@ -519,293 +399,376 @@ def install(
                     file=src.name,
                 )
             hint = f" — abra com: spookdroid launch {meta.package}" if meta.package else ""
-            console.print(f"[green]✓[/green] {esc(meta.label)} instalado{hint}")
+            console.print(f"✓ {meta.label} instalado{hint}", color="green")
         finally:
             bundle.cleanup()
 
 
-@app.command()
-def uninstall(
-    package: Annotated[str, typer.Argument(help="Pacote do app (ex.: org.fdroid.fdroid).")],
-    device: Annotated[Optional[str], typer.Option("--device", "-d", help="Dispositivo alvo.")] = None,
-) -> None:
-    """Desinstala um app pelo nome do pacote."""
+def cmd_uninstall(args: argparse.Namespace) -> None:
     cfg, paths, reg = _load_state()
-    dev = _resolve_device(device, cfg, reg, paths)
+    dev = _resolve_device(args.device, cfg, reg, paths)
     eng = _engine(dev, cfg, paths)
-    eng.adb(dev).uninstall(package)
-    if package in reg.meta:
-        del reg.meta[package]
+    eng.adb(dev).uninstall(args.package)
+    if args.package in reg.meta:
+        del reg.meta[args.package]
         reg.save()
-    console.print(f"[green]✓[/green] '{esc(package)}' desinstalado de '{esc(dev.name)}'.")
+    console.print(f"✓ '{args.package}' desinstalado de '{dev.name}'.", color="green")
 
 
-@app.command()
-def apps(
-    device: Annotated[Optional[str], typer.Argument(help="Dispositivo (padrão: o dispositivo padrão).")] = None,
-    all_apps: Annotated[bool, typer.Option("--all", "-a", help="Incluir apps de sistema.")] = False,
-    filter_: Annotated[Optional[str], typer.Option("--filter", "-f", help="Filtrar por texto no pacote ou nome.")] = None,
-) -> None:
-    """Lista os apps instalados no dispositivo."""
+def cmd_apps(args: argparse.Namespace) -> None:
     cfg, paths, reg = _load_state()
-    dev = _resolve_device(device, cfg, reg, paths)
+    dev = _resolve_device(args.device, cfg, reg, paths)
     eng = _engine(dev, cfg, paths)
     adb = eng.adb(dev)
     third = set(adb.list_packages(third_party_only=True))
-    packages = adb.list_packages(third_party_only=not all_apps)
-    needle = (filter_ or "").lower().strip()
-    rows: list[tuple[bool, str, str, str]] = []
+    packages = adb.list_packages(third_party_only=not args.all_apps)
+    needle = (args.filter_ or "").lower().strip()
+    rows: list[tuple[str, str, str]] = []
     for pkg in packages:
         meta = reg.meta.get(pkg) or {}
         label = str(meta.get("label") or "")
         origin = str(meta.get("source") or "")
         if needle and needle not in pkg.lower() and needle not in label.lower():
             continue
-        rows.append((pkg in third, pkg, label, origin))
-    rows.sort(key=lambda r: (not r[0], r[1]))
-    title = f"Apps em '{dev.name}'" + ("" if all_apps else " (de terceiros)")
-    table = Table(title=title, title_justify="left", header_style="bold")
-    table.add_column("Pacote")
-    table.add_column("Nome")
-    table.add_column("Origem")
+        origin_cell = origin if origin else ("sistema" if pkg not in third else "—")
+        rows.append((pkg, label or "—", origin_cell))
+    title = f"Apps em '{dev.name}'" + ("" if args.all_apps else " (de terceiros)")
     shown = rows[:400]
-    for is_third, pkg, label, origin in shown:
-        origin_cell = esc(origin) if origin else ("[dim]sistema[/dim]" if not is_third else "[dim]—[/dim]")
-        table.add_row(esc(pkg), esc(label) if label else "[dim]—[/dim]", origin_cell)
-    console.print(table)
-    summary = f"{len(rows)} app(s)" + (f" — filtro: '{esc(filter_)}'" if filter_ else "")
+    table(["Pacote", "Nome", "Origem"], shown, title=title, out=console)
+    summary = f"{len(rows)} app(s)" + (f" — filtro: '{args.filter_}'" if args.filter_ else "")
     if len(rows) > len(shown):
         summary += f" (mostrando os {len(shown)} primeiros)"
-    console.print(f"[dim]{summary}[/dim]")
+    console.print(summary, color="dim")
 
 
-@app.command()
-def launch(
-    target: Annotated[str, typer.Argument(help="Pacote exato ou parte do nome/rótulo do app (ex.: fdroid).")],
-    device: Annotated[Optional[str], typer.Option("--device", "-d", help="Dispositivo alvo.")] = None,
-) -> None:
-    """Abre um app instalado no Android."""
+def cmd_launch(args: argparse.Namespace) -> None:
     cfg, paths, reg = _load_state()
-    dev = _resolve_device(device, cfg, reg, paths)
+    dev = _resolve_device(args.device, cfg, reg, paths)
     eng = _engine(dev, cfg, paths)
     _ensure_running(dev, eng)
     adb = eng.adb(dev)
-    package = _resolve_package(target, adb, reg)
+    package = _resolve_package(args.target, adb, reg)
     msg = eng.launch(dev, package)
-    console.print(f"[green]✓[/green] {esc(msg)}")
+    console.print(f"✓ {msg}", color="green")
 
 
-@app.command("stop-app")
-def stop_app(
-    package: Annotated[str, typer.Argument(help="Pacote do app.")],
-    device: Annotated[Optional[str], typer.Option("--device", "-d", help="Dispositivo alvo.")] = None,
-) -> None:
-    """Força o encerramento de um app."""
+def cmd_stop_app(args: argparse.Namespace) -> None:
     cfg, paths, reg = _load_state()
-    dev = _resolve_device(device, cfg, reg, paths)
+    dev = _resolve_device(args.device, cfg, reg, paths)
     eng = _engine(dev, cfg, paths)
-    msg = eng.adb(dev).force_stop(package)
-    console.print(f"[green]✓[/green] {esc(msg)}")
+    msg = eng.adb(dev).force_stop(args.package)
+    console.print(f"✓ {msg}", color="green")
 
 
-@app.command()
-def search(
-    query: Annotated[str, typer.Argument(help="Termo de busca (nome, pacote ou descrição).")],
-    limit: Annotated[int, typer.Option("--limit", "-n", help="Máximo de resultados.")] = 15,
-    refresh: Annotated[bool, typer.Option("--refresh", help="Baixar o índice do F-Droid novamente.")] = False,
-) -> None:
-    """Busca apps no catálogo oficial do F-Droid."""
+def cmd_search(args: argparse.Namespace) -> None:
     cfg, paths, _reg = _load_state()
     index = FdroidIndex(paths, cfg, console)
-    with console.status("Carregando o catálogo do F-Droid...", spinner="dots"):
-        index.ensure_index(refresh=refresh)
-        results = index.search(query, limit=limit)
+    console.update("Carregando o catálogo do F-Droid...")
+    try:
+        index.ensure_index(refresh=args.refresh)
+        results = index.search(args.query, limit=args.limit)
+    finally:
+        console.clear_line()
     if not results:
-        console.print(f"[yellow]Nenhum app encontrado no F-Droid para '{esc(query)}'.[/yellow]")
+        console.print(f"Nenhum app encontrado no F-Droid para '{args.query}'.", color="yellow")
         return
-    table = Table(title=f"F-Droid · busca por '{query}'", title_justify="left", header_style="bold")
-    table.add_column("Pacote", style="cyan")
-    table.add_column("Nome")
-    table.add_column("Versão")
-    table.add_column("Tam.", justify="right")
-    table.add_column("Resumo", max_width=70)
-    for info in results:
-        table.add_row(
-            esc(info.package),
-            esc(info.label),
-            esc(info.version or "—"),
+    rows = [
+        (
+            info.package,
+            info.label,
+            info.version or "—",
             human_size(info.size) if info.size else "—",
-            esc(info.summary or ""),
+            info.summary or "",
         )
-    console.print(table)
-    console.print("[dim]Instale com: spookdroid get <pacote>[/dim]")
+        for info in results
+    ]
+    table(
+        ["Pacote", "Nome", "Versão", "Tam.", "Resumo"],
+        rows,
+        title=f"F-Droid · busca por '{args.query}'",
+        max_widths=[None, None, None, None, 70],
+        out=console,
+    )
+    console.print("Instale com: spookdroid get <pacote>", color="dim")
 
 
-@app.command()
-def get(
-    target: Annotated[str, typer.Argument(help="Pacote exato ou nome do app no F-Droid (ex.: org.fdroid.fdroid).")],
-    device: Annotated[Optional[str], typer.Option("--device", "-d", help="Dispositivo alvo.")] = None,
-    refresh: Annotated[bool, typer.Option("--refresh", help="Baixar o índice do F-Droid novamente.")] = False,
-    launch_app: Annotated[bool, typer.Option("--launch", "-l", help="Abrir o app depois de instalar.")] = False,
-) -> None:
-    """Baixa um app do F-Droid (verificando sha256) e instala no dispositivo."""
+def cmd_get(args: argparse.Namespace) -> None:
     cfg, paths, reg = _load_state()
-    dev = _resolve_device(device, cfg, reg, paths)
+    dev = _resolve_device(args.device, cfg, reg, paths)
     eng = _engine(dev, cfg, paths)
     index = FdroidIndex(paths, cfg, console)
-    with console.status("Consultando o catálogo do F-Droid...", spinner="dots"):
-        index.ensure_index(refresh=refresh)
-        info = index.resolve(target)
-    console.print(
-        Panel(
-            f"[bold]{esc(info.label)}[/bold]  [dim]v{esc(info.version)} · {esc(info.package)}[/dim]\n"
-            f"{esc(info.summary)}\n"
-            f"[dim]F-Droid · {human_size(info.size)} · licença {esc(info.license or '?')} · sha256 {esc(info.sha256[:16])}…[/dim]",
-            title="F-Droid",
-            title_align="left",
-            border_style="green",
-        )
+    console.update("Consultando o catálogo do F-Droid...")
+    try:
+        index.ensure_index(refresh=args.refresh)
+        info = index.resolve(args.target)
+    finally:
+        console.clear_line()
+    panel(
+        "F-Droid",
+        [
+            f"{info.label}  v{info.version} · {info.package}",
+            info.summary,
+            f"F-Droid · {human_size(info.size)} · licença {info.license or '?'} · sha256 {info.sha256[:16]}…",
+        ],
+        out=console,
     )
     apk_path = index.fetch(info)
     _ensure_running(dev, eng)
     bundle = prepare_apk_source(apk_path, paths.tmp_dir, aapt2_for(cfg))
     try:
-        console.print(f"Instalando [bold]{esc(info.label)}[/bold] em '{esc(dev.name)}'...")
+        console.print(f"Instalando {info.label} em '{dev.name}'...")
         eng.install(dev, bundle.apks, bundle.obbs)
     finally:
         bundle.cleanup()
     reg.set_meta(info.package, label=info.label, version=info.version, source="fdroid", file=apk_path.name)
-    console.print(f"[green]✓[/green] {esc(info.label)} instalado em '{esc(dev.name)}'.")
-    if launch_app:
-        console.print(f"[green]✓[/green] {esc(eng.launch(dev, info.package))}")
+    console.print(f"✓ {info.label} instalado em '{dev.name}'.", color="green")
+    if args.launch_app:
+        console.print(f"✓ {eng.launch(dev, info.package)}", color="green")
     else:
-        console.print(f"[dim]Abra com: spookdroid launch {esc(info.package)}[/dim]")
+        console.print(f"Abra com: spookdroid launch {info.package}", color="dim")
 
 
-@app.command()
-def screenshot(
-    device: Annotated[Optional[str], typer.Argument(help="Dispositivo (padrão: o dispositivo padrão).")] = None,
-    output: Annotated[Optional[Path], typer.Option("--output", "-o", help="Arquivo de saída (.png).")] = None,
-) -> None:
-    """Salva um screenshot da tela do Android."""
+def cmd_screenshot(args: argparse.Namespace) -> None:
     cfg, paths, reg = _load_state()
-    dev = _resolve_device(device, cfg, reg, paths)
+    dev = _resolve_device(args.device, cfg, reg, paths)
     eng = _engine(dev, cfg, paths)
     adb = eng.adb(dev)
-    out = output.expanduser() if output else Path.cwd() / f"spookdroid-{dev.name}-{time.strftime('%Y%m%d-%H%M%S')}.png"
+    if args.output:
+        out = args.output.expanduser()
+    else:
+        out = Path.cwd() / f"spookdroid-{dev.name}-{time.strftime('%Y%m%d-%H%M%S')}.png"
     if out.suffix.lower() != ".png":
         out = out.with_suffix(".png")
     adb.screencap(out)
-    console.print(f"[green]✓[/green] Screenshot salvo em [bold]{esc(str(out.resolve()))}[/bold]")
+    console.print(f"✓ Screenshot salvo em {out.resolve()}", color="green")
 
 
-@app.command(context_settings={"allow_extra_args": True, "ignore_unknown_options": True})
-def shell(
-    ctx: typer.Context,
-    device: Annotated[Optional[str], typer.Option("--device", "-d", help="Dispositivo alvo.")] = None,
-) -> None:
-    """Executa um comando no Android via adb shell, ou abre um shell interativo.
-
-    Exemplos: spookdroid shell -d pixel getprop ro.build.version.release
-    spookdroid shell -d pixel -- "pm list packages | grep google"
-    """
+def cmd_shell(args: argparse.Namespace) -> None:
     cfg, paths, reg = _load_state()
-    dev = _resolve_device(device, cfg, reg, paths)
+    dev = _resolve_device(args.device, cfg, reg, paths)
     eng = _engine(dev, cfg, paths)
     adb = eng.adb(dev)
-    args = list(ctx.args)
-    if args and args[0] == "--":
-        args = args[1:]
-    if not args:
-        console.print(f"[dim]adb shell interativo em '{dev.name}' (saia com Ctrl+D ou 'exit')[/dim]")
+    cmd_args = list(args.cmd)
+    if cmd_args and cmd_args[0] == "--":
+        cmd_args = cmd_args[1:]
+    if not cmd_args:
+        console.print(f"adb shell interativo em '{dev.name}' (saia com Ctrl+D ou 'exit')", color="dim")
         cp = subprocess.run([adb.adb, "-s", adb.serial, "shell"])
-        raise typer.Exit(code=cp.returncode)
-    cp = adb.shell_cp(args, timeout=None)
+        raise SystemExit(cp.returncode)
+    cp = adb.shell_cp(cmd_args, timeout=None)
     if cp.stdout:
         sys.stdout.write(cp.stdout)
         sys.stdout.flush()
     if cp.stderr:
         sys.stderr.write(cp.stderr)
         sys.stderr.flush()
-    raise typer.Exit(code=cp.returncode)
+    raise SystemExit(cp.returncode)
 
 
-@app.command()
-def push(
-    source: Annotated[Path, typer.Argument(help="Arquivo ou diretório local.")],
-    remote: Annotated[str, typer.Argument(help="Destino no Android (ex.: /sdcard/Download/).")],
-    device: Annotated[Optional[str], typer.Option("--device", "-d", help="Dispositivo alvo.")] = None,
-) -> None:
-    """Copia um arquivo/diretório do computador para o Android (adb push)."""
+def cmd_push(args: argparse.Namespace) -> None:
     cfg, paths, reg = _load_state()
-    dev = _resolve_device(device, cfg, reg, paths)
+    dev = _resolve_device(args.device, cfg, reg, paths)
     eng = _engine(dev, cfg, paths)
-    src = source.expanduser()
+    src = args.source.expanduser()
     if not src.exists():
-        raise InstallError(f"arquivo/diretório não encontrado: {source}")
-    out = eng.adb(dev).push(src, remote)
-    console.print(f"[green]✓[/green] {esc(out or 'arquivo enviado')}")
+        raise InstallError(f"arquivo/diretório não encontrado: {args.source}")
+    out = eng.adb(dev).push(src, args.remote)
+    console.print(f"✓ {out or 'arquivo enviado'}", color="green")
 
 
-@app.command()
-def pull(
-    remote: Annotated[str, typer.Argument(help="Arquivo no Android (ex.: /sdcard/Download/foo.pdf).")],
-    local: Annotated[Optional[Path], typer.Argument(help="Destino local (padrão: diretório atual).")] = None,
-    device: Annotated[Optional[str], typer.Option("--device", "-d", help="Dispositivo alvo.")] = None,
-) -> None:
-    """Copia um arquivo do Android para o computador (adb pull)."""
+def cmd_pull(args: argparse.Namespace) -> None:
     cfg, paths, reg = _load_state()
-    dev = _resolve_device(device, cfg, reg, paths)
+    dev = _resolve_device(args.device, cfg, reg, paths)
     eng = _engine(dev, cfg, paths)
-    dest = local.expanduser() if local else Path.cwd() / (Path(remote.rstrip("/")).name or "arquivo")
-    out = eng.adb(dev).pull(remote, dest)
-    console.print(f"[green]✓[/green] {esc(out or f'arquivo salvo em {dest}')}")
+    if args.local:
+        dest = args.local.expanduser()
+    else:
+        dest = Path.cwd() / (Path(args.remote.rstrip("/")).name or "arquivo")
+    out = eng.adb(dev).pull(args.remote, dest)
+    console.print(f"✓ {out or f'arquivo salvo em {dest}'}", color="green")
 
 
-# -------------------------------------------------------------------- config
-config_app = typer.Typer(help="Mostra ou altera a configuração do SpookDroid.", no_args_is_help=True)
-app.add_typer(config_app, name="config")
-
-
-@config_app.command("show")
-def config_show() -> None:
-    """Mostra a configuração atual e os caminhos usados."""
+def cmd_config_show(args: argparse.Namespace) -> None:
     cfg, paths, _reg = _load_state()
-    table = Table(title="Configuração", title_justify="left", header_style="bold")
-    table.add_column("Chave")
-    table.add_column("Valor")
-    for key, value in config_as_dict(cfg).items():
-        table.add_row(key, esc(str(value)) if value is not None else "[dim](automático)[/dim]")
-    console.print(table)
-    console.print(f"[dim]config: {paths.config_file}[/dim]")
-    console.print(f"[dim]dados:  {paths.data_dir}[/dim]")
+    rows = [(key, str(value) if value is not None else "(automático)") for key, value in config_as_dict(cfg).items()]
+    table(["Chave", "Valor"], rows, title="Configuração", out=console)
+    console.print(f"config: {paths.config_file}", color="dim")
+    console.print(f"dados:  {paths.data_dir}", color="dim")
 
 
-@config_app.command("set")
-def config_set(
-    key: Annotated[str, typer.Argument(help="Chave de configuração (veja 'spookdroid config show').")],
-    value: Annotated[str, typer.Argument(help="Novo valor ('none' limpa campos opcionais).")],
-) -> None:
-    """Altera uma chave de configuração."""
+def cmd_config_set(args: argparse.Namespace) -> None:
     cfg, paths, _reg = _load_state()
     try:
-        set_config_value(cfg, key, value, paths)
+        set_config_value(cfg, args.key, args.value, paths)
     except KeyError as exc:
-        raise DeviceError(f"chave de configuração desconhecida: '{key}'") from exc
+        raise DeviceError(f"chave de configuração desconhecida: '{args.key}'") from exc
     except ValueError as exc:
-        raise DeviceError(f"valor inválido para '{key}': {value!r}") from exc
-    console.print(f"[green]✓[/green] {key} = {getattr(cfg, key)!r}")
+        raise DeviceError(f"valor inválido para '{args.key}': {args.value!r}") from exc
+    console.print(f"✓ {args.key} = {getattr(cfg, args.key)!r}", color="green")
 
 
-# ---------------------------------------------------------------------- main
-def main() -> None:
+# ---------------------------------------------------------------------- parser
+def _build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="spookdroid",
+        description=(
+            "Emulador Android gerenciável pela linha de comando (Android SDK oficial, sem dependências externas).\n"
+            "Apps: Play Store, F-Droid e APKs locais/URL (inclusive .xapk/.apks/.apkm)."
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    parser.add_argument("-V", "--version", action="version", version=f"spookdroid {__version__}")
+    sub = parser.add_subparsers(dest="command", metavar="comando")
+
+    p = sub.add_parser("doctor", help="Verifica KVM, adb, SDK, emulador, imagem Play Store, disco e catálogo.")
+    p.add_argument("--strict", action="store_true", help="Sai com código 1 se alguma checagem falhar.")
+    p.set_defaults(handler=cmd_doctor)
+
+    p = sub.add_parser("engines", help="Lista os motores de emulação e se estão prontos.")
+    p.set_defaults(handler=cmd_engines)
+
+    p = sub.add_parser("devices", help="Lista os dispositivos cadastrados e o estado atual.")
+    p.set_defaults(handler=cmd_devices)
+
+    p = sub.add_parser("create", help="Cria um AVD (Android Virtual Device).")
+    p.add_argument("name", help="Nome do dispositivo (ex.: pixel, trabalho).")
+    p.add_argument("--image", help="ID da system image (ex.: system-images;android-36;google_apis_playstore;x86_64).")
+    p.add_argument("--profile", help="Perfil de hardware do AVD (avdmanager -d): pixel_7, pixel_5, medium_phone...")
+    p.add_argument("--ram", type=int, help="RAM do AVD em MB.")
+    p.add_argument("--cores", type=int, help="Núcleos de CPU do AVD.")
+    p.add_argument("--gpu", help="GPU do AVD: auto, host, swiftshader_indirect.")
+    p.add_argument("--data-size", help="Tamanho da partição de dados (ex.: 8G).")
+    p.add_argument("--default", action="store_true", help="Definir como dispositivo padrão.")
+    p.add_argument("--no-install", action="store_true", help="Não baixar pacotes ausentes do SDK automaticamente.")
+    p.set_defaults(handler=cmd_create)
+
+    p = sub.add_parser("start", help="Liga o dispositivo e espera o Android ficar pronto.")
+    p.add_argument("device", nargs="?", help="Dispositivo (padrão: o dispositivo padrão).")
+    p.add_argument("--headless", action="store_true", help="Iniciar sem janela (automação/testes).")
+    p.add_argument("-t", "--timeout", type=int, default=600, help="Segundos máximos aguardando o boot.")
+    p.set_defaults(handler=cmd_start)
+
+    p = sub.add_parser("stop", help="Desliga o dispositivo (o snapshot é salvo).")
+    p.add_argument("device", nargs="?", help="Dispositivo (padrão: o dispositivo padrão).")
+    p.set_defaults(handler=cmd_stop)
+
+    p = sub.add_parser("status", help="Mostra o estado detalhado do dispositivo.")
+    p.add_argument("device", nargs="?", help="Dispositivo (padrão: o dispositivo padrão).")
+    p.set_defaults(handler=cmd_status)
+
+    p = sub.add_parser("ui", help="Mostra a janela do Android (inicia com janela se preciso).")
+    p.add_argument("device", nargs="?", help="Dispositivo (padrão: o dispositivo padrão).")
+    p.add_argument("-t", "--timeout", type=int, default=600, help="Segundos máximos aguardando o boot, se precisar iniciar.")
+    p.set_defaults(handler=cmd_ui)
+
+    p = sub.add_parser("store", help="Abre a Google Play Store no Android (opcionalmente com uma busca).")
+    p.add_argument("device", nargs="?", help="Dispositivo (padrão: o dispositivo padrão).")
+    p.add_argument("-s", "--search", help="Abre a Play Store já buscando por este termo.")
+    p.set_defaults(handler=cmd_store)
+
+    p = sub.add_parser("install", help="Instala APKs (arquivo local, URL ou bundle com splits/OBB).")
+    p.add_argument("targets", nargs="+", help="Arquivo(s) .apk/.xapk/.apks/.apkm ou URL(s) http(s).")
+    p.add_argument("-d", "--device", help="Dispositivo alvo.")
+    p.add_argument("--reinstall", action=argparse.BooleanOptionalAction, default=True, help="Substituir app já instalado (-r).")
+    p.add_argument("--grant", action=argparse.BooleanOptionalAction, default=True, help="Conceder permissões runtime automaticamente (-g).")
+    p.set_defaults(handler=cmd_install)
+
+    p = sub.add_parser("uninstall", help="Desinstala um app pelo nome do pacote.")
+    p.add_argument("package", help="Pacote do app (ex.: org.fdroid.fdroid).")
+    p.add_argument("-d", "--device", help="Dispositivo alvo.")
+    p.set_defaults(handler=cmd_uninstall)
+
+    p = sub.add_parser("apps", help="Lista os apps instalados no dispositivo.")
+    p.add_argument("device", nargs="?", help="Dispositivo (padrão: o dispositivo padrão).")
+    p.add_argument("-a", "--all", dest="all_apps", action="store_true", help="Incluir apps de sistema.")
+    p.add_argument("-f", "--filter", dest="filter_", help="Filtrar por texto no pacote ou nome.")
+    p.set_defaults(handler=cmd_apps)
+
+    p = sub.add_parser("launch", help="Abre um app instalado no Android.")
+    p.add_argument("target", help="Pacote exato ou parte do nome/rótulo do app (ex.: fdroid).")
+    p.add_argument("-d", "--device", help="Dispositivo alvo.")
+    p.set_defaults(handler=cmd_launch)
+
+    p = sub.add_parser("stop-app", help="Força o encerramento de um app.")
+    p.add_argument("package", help="Pacote do app.")
+    p.add_argument("-d", "--device", help="Dispositivo alvo.")
+    p.set_defaults(handler=cmd_stop_app)
+
+    p = sub.add_parser("search", help="Busca apps no catálogo oficial do F-Droid.")
+    p.add_argument("query", help="Termo de busca (nome, pacote ou descrição).")
+    p.add_argument("-n", "--limit", type=int, default=15, help="Máximo de resultados.")
+    p.add_argument("--refresh", action="store_true", help="Baixar o índice do F-Droid novamente.")
+    p.set_defaults(handler=cmd_search)
+
+    p = sub.add_parser("get", help="Baixa um app do F-Droid (verificando sha256) e instala no dispositivo.")
+    p.add_argument("target", help="Pacote exato ou nome do app no F-Droid (ex.: org.fdroid.fdroid).")
+    p.add_argument("-d", "--device", help="Dispositivo alvo.")
+    p.add_argument("--refresh", action="store_true", help="Baixar o índice do F-Droid novamente.")
+    p.add_argument("-l", "--launch", dest="launch_app", action="store_true", help="Abrir o app depois de instalar.")
+    p.set_defaults(handler=cmd_get)
+
+    p = sub.add_parser("screenshot", help="Salva um screenshot da tela do Android.")
+    p.add_argument("device", nargs="?", help="Dispositivo (padrão: o dispositivo padrão).")
+    p.add_argument("-o", "--output", type=Path, help="Arquivo de saída (.png).")
+    p.set_defaults(handler=cmd_screenshot)
+
+    p = sub.add_parser(
+        "shell",
+        help="Executa um comando no Android via adb shell, ou abre um shell interativo.",
+        description=(
+            "Executa um comando no Android via adb shell, ou abre um shell interativo.\n"
+            "Exemplos: spookdroid shell -d pixel getprop ro.build.version.release\n"
+            "          spookdroid shell -d pixel -- \"pm list packages | grep google\""
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
+    p.add_argument("-d", "--device", help="Dispositivo alvo.")
+    p.add_argument("cmd", nargs=argparse.REMAINDER, help="Comando a executar (opcional).")
+    p.set_defaults(handler=cmd_shell)
+
+    p = sub.add_parser("push", help="Copia um arquivo/diretório do computador para o Android (adb push).")
+    p.add_argument("source", type=Path, help="Arquivo ou diretório local.")
+    p.add_argument("remote", help="Destino no Android (ex.: /sdcard/Download/).")
+    p.add_argument("-d", "--device", help="Dispositivo alvo.")
+    p.set_defaults(handler=cmd_push)
+
+    p = sub.add_parser("pull", help="Copia um arquivo do Android para o computador (adb pull).")
+    p.add_argument("remote", help="Arquivo no Android (ex.: /sdcard/Download/foo.pdf).")
+    p.add_argument("local", nargs="?", type=Path, help="Destino local (padrão: diretório atual).")
+    p.add_argument("-d", "--device", help="Dispositivo alvo.")
+    p.set_defaults(handler=cmd_pull)
+
+    p_config = sub.add_parser("config", help="Mostra ou altera a configuração do SpookDroid.")
+    p_config.set_defaults(_parser=p_config)
+    cfg_sub = p_config.add_subparsers(dest="config_command", metavar="subcomando")
+
+    pc = cfg_sub.add_parser("show", help="Mostra a configuração atual e os caminhos usados.")
+    pc.set_defaults(handler=cmd_config_show)
+
+    pc = cfg_sub.add_parser("set", help="Altera uma chave de configuração.")
+    pc.add_argument("key", help="Chave de configuração (veja 'spookdroid config show').")
+    pc.add_argument("value", help="Novo valor ('none' limpa campos opcionais).")
+    pc.set_defaults(handler=cmd_config_set)
+
+    return parser
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = _build_parser()
+    args = parser.parse_args(argv)
+    if not getattr(args, "command", None):
+        parser.print_help()
+        return
+    if args.command == "config" and not getattr(args, "config_command", None):
+        args._parser.print_help()
+        return
     try:
-        app(prog_name="spookdroid")
+        args.handler(args)
     except SpookDroidError as exc:
-        err_console.print(f"[bold red]erro:[/bold red] {esc(str(exc))}")
+        err_console.print(f"erro: {exc}", color="red")
         raise SystemExit(1) from None
     except KeyboardInterrupt:
-        err_console.print("\n[dim]interrompido[/dim]")
+        err_console.print("\ninterrompido", color="dim")
         raise SystemExit(130) from None
 
 

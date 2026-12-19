@@ -1,4 +1,4 @@
-"""Interface comum dos motores de emulação (AVD/QEMU, Waydroid, ...)."""
+"""Interface comum dos motores de emulação (AVD/QEMU e futuros motores)."""
 
 from __future__ import annotations
 

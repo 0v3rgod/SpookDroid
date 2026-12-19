@@ -40,7 +40,7 @@ class ConfigTests(unittest.TestCase):
     def test_roundtrip_save_load(self) -> None:
         cfg = Config(
             default_device="pixel",
-            default_engine="waydroid",
+            default_engine="custom",
             android_home="/opt/android",
             avd_image="system-images;android-34;google_apis;x86_64",
             avd_ram_mb=2048,

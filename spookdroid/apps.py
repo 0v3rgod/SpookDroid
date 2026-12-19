@@ -17,20 +17,11 @@ import zipfile
 from dataclasses import dataclass
 from pathlib import Path
 
-from rich.console import Console
-from rich.progress import (
-    BarColumn,
-    DownloadColumn,
-    Progress,
-    TextColumn,
-    TimeRemainingColumn,
-    TransferSpeedColumn,
-)
-
 from .config import Config, Paths
 from .errors import CatalogError, InstallError, SpookDroidError
 from .models import USER_AGENT, ApkInfo, AppInfo
 from .sdk import aapt2_bin, find_sdk
+from .term import Console
 from .util import human_size, run, safe_filename
 
 
@@ -246,15 +237,16 @@ def download_file(
     if dest.exists():
         if sha256 and sha256_file(dest) == sha256.lower():
             if console:
-                console.print(f"[dim]usando cache: {dest.name}[/dim]")
+                console.print(f"usando cache: {dest.name}", color="dim")
             return dest
         if not sha256 and (expected_size is None or dest.stat().st_size == expected_size):
             if console:
-                console.print(f"[dim]usando cache: {dest.name}[/dim]")
+                console.print(f"usando cache: {dest.name}", color="dim")
             return dest
 
     request = urllib.request.Request(url, headers={"User-Agent": USER_AGENT})
     part = dest.with_name(dest.name + ".part")
+    label = description or name
     try:
         with urllib.request.urlopen(request, timeout=90) as response:
             total = expected_size
@@ -263,21 +255,7 @@ def download_file(
                 total = int(length) if length and length.isdigit() else None
             digest = hashlib.sha256()
             done = 0
-            progress: Progress | None = None
-            task_id = None
-            label = description or name
-            if console is not None and console.is_terminal:
-                progress = Progress(
-                    TextColumn("[bold]{task.description}"),
-                    BarColumn(),
-                    DownloadColumn(),
-                    TransferSpeedColumn(),
-                    TimeRemainingColumn(),
-                    console=console,
-                    transient=True,
-                )
-                progress.start()
-                task_id = progress.add_task(label, total=total)
+            last_shown = 0.0
             try:
                 with open(part, "wb") as out:
                     while True:
@@ -287,11 +265,19 @@ def download_file(
                         out.write(chunk)
                         digest.update(chunk)
                         done += len(chunk)
-                        if progress is not None and task_id is not None:
-                            progress.update(task_id, completed=done)
+                        now = time.monotonic()
+                        if console is not None and console.is_terminal and now - last_shown >= 0.2:
+                            last_shown = now
+                            if total:
+                                pct = done * 100 / total
+                                console.update(
+                                    f"Baixando {label}: {human_size(done)} / {human_size(total)} ({pct:.0f}%)"
+                                )
+                            else:
+                                console.update(f"Baixando {label}: {human_size(done)}")
             finally:
-                if progress is not None:
-                    progress.stop()
+                if console is not None:
+                    console.clear_line()
     except (urllib.error.URLError, OSError, ValueError) as exc:
         if isinstance(exc, urllib.error.HTTPError):
             exc.close()
@@ -372,7 +358,8 @@ class FdroidIndex:
             if self.paths.index_file.exists():
                 if self.console:
                     self.console.print(
-                        f"[yellow]aviso:[/yellow] não foi possível atualizar o índice do F-Droid ({exc}); usando o cache local."
+                        f"aviso: não foi possível atualizar o índice do F-Droid ({exc}); usando o cache local.",
+                        color="yellow",
                     )
                 return
             raise CatalogError(f"não foi possível baixar o índice do F-Droid ({url}): {exc}") from exc
@@ -519,9 +506,7 @@ class FdroidIndex:
         if not app.download_url:
             raise CatalogError(f"app sem URL de download: {app.package}")
         if self.console and app.size and not (self.paths.apk_cache / safe_filename(app.filename)).exists():
-            self.console.print(
-                f"Baixando [bold]{app.label}[/bold] {app.version} ([dim]{human_size(app.size)}[/dim])..."
-            )
+            self.console.print(f"Baixando {app.label} {app.version} ({human_size(app.size)})...")
         return download_file(
             app.download_url,
             self.paths.apk_cache,

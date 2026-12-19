@@ -6,7 +6,6 @@ import os
 from pathlib import Path
 
 from .config import Config, Paths
-from .engines.waydroid import WaydroidEngine
 from .errors import SpookDroidError
 from .models import CheckResult
 from .sdk import (
@@ -128,22 +127,7 @@ def collect_checks(cfg: Config, paths: Paths) -> list[CheckResult]:
             )
         )
 
-    # 7. waydroid
-    wd = WaydroidEngine(cfg, paths)
-    avail = wd.availability()
-    if avail.available:
-        checks.append(CheckResult("Waydroid", "ok", avail.detail))
-    else:
-        checks.append(
-            CheckResult(
-                "Waydroid",
-                "warn",
-                avail.detail,
-                "opcional: o Waydroid roda Android em container (leve); sem ele o motor avd continua funcionando",
-            )
-        )
-
-    # 8. disco
+    # 7. disco
     free = free_gb(Path.home())
     status = "ok" if free >= 20 else ("warn" if free >= 8 else "fail")
     checks.append(
@@ -155,7 +139,7 @@ def collect_checks(cfg: Config, paths: Paths) -> list[CheckResult]:
         )
     )
 
-    # 9. catálogo F-Droid
+    # 8. catálogo F-Droid
     if paths.index_file.exists():
         mb = paths.index_file.stat().st_size / (1024 * 1024)
         checks.append(CheckResult("Catálogo F-Droid", "ok", f"índice em cache ({mb:.0f} MB)"))
